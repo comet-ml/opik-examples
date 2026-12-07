@@ -140,8 +140,10 @@ class TraceFilter:
         api_filters: list[dict] = []
 
         if self.before is not None:
-            # to_time is a dedicated param, not a filter object
-            params["to_time"] = _fmt_dt(self.before)
+            # Filter on start_time, the time shown in the UI. The to_time query param filters on the
+            # trace id's embedded timestamp instead, which is the ingestion time when the server
+            # generated the id, so backfilled or imported traces would never age out.
+            api_filters.append({"field": "start_time", "operator": "<", "value": _fmt_dt(self.before)})
 
         if self.after is not None:
             api_filters.append({"field": "start_time", "operator": ">", "value": _fmt_dt(self.after)})
@@ -332,7 +334,8 @@ def fetch_trace_count(env: dict, project_name: str, tf: TraceFilter) -> int:
 
 def _fetch_trace_page(env: dict, project_name: str, tf: TraceFilter, page: int) -> dict:
     url = f"{env['base_url']}/opik/api/v1/private/traces"
-    params = {"project_name": project_name, "page": page, "size": BATCH_SIZE}
+    # Only ids are needed; truncate keeps 1,000-trace pages from carrying full input/output bodies.
+    params = {"project_name": project_name, "page": page, "size": BATCH_SIZE, "truncate": "true"}
     params.update(tf.to_api_params())
     resp = requests.get(url, headers=_make_headers(env), params=params)
     resp.raise_for_status()
@@ -345,47 +348,102 @@ def collect_trace_ids(
     tf: TraceFilter,
     label: str = "",
 ) -> tuple[list[str], str | None]:
-    """Collect all matching trace IDs by always fetching page 1 until exhausted.
+    """Collect all matching trace IDs without deleting anything (used by --dry-run).
 
-    We always request page=1 rather than incrementing the page number.
-    Offset-based pagination against a live dataset is unreliable: after deleting
-    the first N traces, page 2 of the original result set no longer exists at the
-    same offset, causing traces to be skipped. Repeatedly fetching page 1 until
-    the response is empty avoids this entirely.
+    Nothing changes between requests, so ordinary page-number pagination is correct here.
+    The real delete path uses delete_matching_traces(), which deletes as it goes.
     """
     all_ids: list[str] = []
+    seen: set[str] = set()
     project_id: str | None = None
 
     desc = f" ({label})" if label else ""
     print(f"  Collecting IDs{desc} ...", flush=True)
 
-    # Get the expected total first for progress reporting
-    data = _fetch_trace_page(env, project_name, tf, page=1)
-    total = data.get("total", 0)
-    content = data.get("content", [])
-
-    if not content:
-        return all_ids, project_id
-
-    batch_num = 1
-    while content:
-        for trace in content:
+    page = 1
+    while True:
+        data = _fetch_trace_page(env, project_name, tf, page=page)
+        total = data.get("total", 0)
+        content = data.get("content", [])
+        new = [t for t in content if t["id"] not in seen]
+        for trace in new:
+            seen.add(trace["id"])
             all_ids.append(trace["id"])
             if project_id is None:
                 project_id = trace.get("project_id")
 
-        print(f"    Batch {batch_num}: {len(content)} traces (collected: {len(all_ids)} / {total})")
+        if content:
+            print(f"    Page {page}: {len(content)} traces (collected: {len(all_ids)} / {total})")
 
-        if len(content) < BATCH_SIZE:
-            # Last page — no more results
+        # Stop on a short page, or if a page brings nothing new (guards against a server
+        # that ignores the page parameter).
+        if len(content) < BATCH_SIZE or not new:
             break
-
-        batch_num += 1
-        data = _fetch_trace_page(env, project_name, tf, page=1)
-        total = data.get("total", 0)
-        content = data.get("content", [])
+        page += 1
 
     return all_ids, project_id
+
+
+STALL_RETRIES = 5  # Re-reads allowed when a page still shows already-deleted traces
+STALL_BACKOFF = 2.0  # Seconds, doubled on each retry
+
+
+def delete_matching_traces(
+    env: dict,
+    project_name: str,
+    project_id: str | None,
+    tf: TraceFilter,
+    label: str = "",
+) -> int:
+    """Delete every trace matching the filter, one page at a time.
+
+    Each round reads page 1, deletes those traces, then reads page 1 again, until it comes
+    back empty. Deleting before re-reading is what makes always-page-1 correct: page 1 is
+    always the next set of survivors, so no offset is skipped and memory stays at one page.
+
+    If page 1 still contains traces this run already deleted (a read served before the delete
+    is visible, e.g. from another replica), back off and re-read. After STALL_RETRIES rounds
+    with no progress, stop with an error rather than loop forever.
+    """
+    desc = f" ({label})" if label else ""
+    print(f"  Deleting{desc} ...", flush=True)
+
+    deleted_ids: set[str] = set()
+    total_deleted = 0
+    round_num = 0
+    stalls = 0
+
+    while True:
+        data = _fetch_trace_page(env, project_name, tf, page=1)
+        content = data.get("content", [])
+        if not content:
+            break
+
+        if project_id is None:
+            project_id = content[0].get("project_id")
+
+        fresh = [t["id"] for t in content if t["id"] not in deleted_ids]
+        if not fresh:
+            stalls += 1
+            if stalls > STALL_RETRIES:
+                raise RuntimeError(
+                    f"{len(content)} traces still listed after being deleted "
+                    f"({STALL_RETRIES} retries). Stopping to avoid an endless loop; "
+                    f"{total_deleted:,} traces were deleted before this point. Re-run to continue."
+                )
+            wait = STALL_BACKOFF * (2 ** (stalls - 1))
+            print(f"    Page still shows deleted traces; waiting {wait:.0f}s before re-reading")
+            time.sleep(wait)
+            continue
+        stalls = 0
+
+        round_num += 1
+        remaining = data.get("total", 0)
+        print(f"    Round {round_num}: {len(fresh)} traces to delete ({remaining:,} matching before it)")
+        total_deleted += batch_delete(env, fresh, project_id, dry_run=False)
+        deleted_ids.update(fresh)
+
+    return total_deleted
 
 
 def batch_delete(
@@ -495,6 +553,20 @@ def cmd_delete(
         print(f"  {'='*58}")
 
         for tf, label in filters:
+            if not dry_run:
+                try:
+                    deleted = delete_matching_traces(env, name, project.get("id"), tf, label=label)
+                except requests.HTTPError as e:
+                    _http_err(f"deleting traces for {name!r}", e)
+                    continue
+                except RuntimeError as e:
+                    print(f"  ERROR: {e}")
+                    continue
+                project_total += deleted
+                print(f"  Done: {deleted:,} traces deleted" if deleted else f"  No traces found ({label})")
+                print()
+                continue
+
             try:
                 ids, pid = collect_trace_ids(env, name, tf, label=label)
             except requests.HTTPError as e:
@@ -505,18 +577,10 @@ def cmd_delete(
                 print(f"  No traces found ({label})")
                 continue
 
-            # Fallback: resolve project_id from the projects index if traces didn't include it
-            if pid is None:
-                pid = project.get("id")
-
             print(f"  Found {len(ids):,} traces ({label})")
-            try:
-                deleted = batch_delete(env, ids, pid, dry_run=dry_run)
-                project_total += deleted
-                verb = "would be deleted" if dry_run else "deleted"
-                print(f"  Done: {deleted:,} traces {verb}")
-            except requests.HTTPError as e:
-                _http_err("deleting traces", e)
+            deleted = batch_delete(env, ids, pid or project.get("id"), dry_run=True)
+            project_total += deleted
+            print(f"  Done: {deleted:,} traces would be deleted")
             print()
 
         print(f"  Project subtotal: {project_total:,} traces")

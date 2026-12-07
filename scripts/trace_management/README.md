@@ -90,8 +90,8 @@ uv run python manage_traces.py delete [filter options] [--dry-run] [--yes]
 | `--projects NAME [NAME ...]` | Projects to target. Omit to target **all** projects in the workspace. |
 | `--config FILE` | Load settings from a JSON config file. CLI flags override config values. |
 | `--older-than-days N` | Target traces older than N days. Mutually exclusive with `--before`. |
-| `--before DATE` | Target traces created before this ISO 8601 date (e.g. `2025-01-31`). |
-| `--after DATE` | Target traces created after this ISO 8601 date (lower bound). |
+| `--before DATE` | Target traces whose start time is before this ISO 8601 date (e.g. `2025-01-31`). |
+| `--after DATE` | Target traces whose start time is after this ISO 8601 date (lower bound). |
 | `--tag TAG [TAG ...]` | Include only traces containing **all** of these tags. |
 | `--exclude-tag TAG [TAG ...]` | Exclude traces containing **any** of these tags. |
 
@@ -195,8 +195,20 @@ OPIK_API_KEY=... OPIK_WORKSPACE=... \
 1. **Config validation** — if `--config` is provided, the file is validated before any network calls.
 2. **Project resolution** — named projects are verified against the workspace; unknown names cause an early error with the list of available projects. If no projects are specified, all workspace projects are discovered automatically.
 3. **Filter construction** — CLI flags and config are merged (`TraceFilter` dataclass). Filters are sent as query parameters to the Opik API.
-4. **Trace collection** — paginated `GET /traces` calls (up to 1,000 per page). `list` uses a single lightweight call; `delete` paginates to collect all matching IDs.
-5. **Batch deletion** — `POST /traces/delete` with up to 1,000 IDs per request, with a 0.2 s delay between batches to respect rate limits.
+4. **Counting and previewing** — `list` makes one lightweight `GET /traces` call per project and reads `total`. `delete --dry-run` pages through every match (up to 1,000 per page, with `truncate=true` so only slim rows come back) and deletes nothing.
+5. **Deletion** — `delete` reads page 1, deletes those traces with `POST /traces/delete` (200 IDs per request, 0.2 s between requests), then reads page 1 again, until no matches remain. Deleting before re-reading means page 1 is always the next set of survivors, so nothing is skipped and memory stays at one page. If a re-read still shows traces that were just deleted, it backs off and retries, and stops with an error after 5 tries instead of looping.
+
+---
+
+## Tests
+
+`test_pagination_mock.py` runs the CLI against an in-memory fake of the Opik API (no account or network needed): more than one page of matches, page boundaries, dry-run, delayed delete visibility, TTL rules and the date filter.
+
+```bash
+uv run python -m unittest test_pagination_mock
+```
+
+`test_manage_traces.py` is the end-to-end walkthrough against a real workspace.
 
 ---
 
@@ -223,4 +235,5 @@ The tool already applies a 0.2 s delay between delete batches. If you still hit 
 - Delete endpoint: `POST /opik/api/v1/private/traces/delete` (max 1,000 IDs per call)
 - Rate-limit delay: 0.2 s between delete batches (configurable via `RATE_LIMIT_DELAY` in the script)
 - Filters are AND-combined server-side
+- Date filters (`--older-than-days`, `--before`, `--after`) apply to the trace's `start_time`, the time shown in the UI
 - `list` uses a single size=1 request per project (reads the `total` field only — fast)
