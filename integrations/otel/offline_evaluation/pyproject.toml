@@ -7,7 +7,8 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "opentelemetry-sdk",
     "opentelemetry-exporter-otlp-proto-http",
-    "opik>=2.0",
+    # [evaluation] brings LiteLLM, which the Hallucination judge in evaluate.py calls.
+    "opik[evaluation]>=2.0",
 ]
 
 [dependency-groups]
