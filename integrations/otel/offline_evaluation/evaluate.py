@@ -7,7 +7,7 @@ This does NOT replace OTel tracing in your app. It runs offline experiments
 against a dataset and records scored results as an Experiment in Opik.
 
 Setup:
-    pip install opik
+    pip install "opik[evaluation]"
 
 Environment variables:
     OPIK_API_KEY        - your Opik API key
@@ -19,8 +19,9 @@ Environment variables:
 import opik
 from opik.evaluation.metrics import Equals, Hallucination
 
-# Note: Hallucination is an LLM-judge metric — it requires an LLM provider to be
-# configured (e.g. set OPENAI_API_KEY). Replace or remove it if you don't have one.
+# Note: Hallucination is an LLM-judge metric — it reaches its model through LiteLLM,
+# which ships in the SDK's optional `evaluation` extra, and it requires an LLM provider
+# to be configured (e.g. set OPENAI_API_KEY). Replace or remove it if you don't have one.
 # Import the function from your application code.
 # opik.evaluate() will call this function for each dataset item.
 from llm_app import answer_question
